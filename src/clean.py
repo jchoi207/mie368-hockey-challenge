@@ -4,6 +4,8 @@ uv run python src/clean.py && uv run pytest
 """
 
 import json
+import subprocess
+from datetime import datetime
 from functools import cache
 from pathlib import Path
 
@@ -563,47 +565,22 @@ def pool(sched: pd.DataFrame, pg: pd.DataFrame, static: pd.DataFrame) -> pd.Data
     return df.sort_values(["date", "tier", "playerId"]).reset_index(drop=True)
 
 
-def summary(t: dict):
-    """What the build produced and how often HCH's own fields are wrong. Pass/fail checks are in tests/ (uv run pytest)."""
-    for name, df in t.items():
-        print(f"{name:14s} {df.shape}")
-    pg, gg, p = t["player_game"], t["goalie_game"], t["pool"]
-    print(
-        "rows from NHL boxscores: player_game",
-        pg.source.eq("nhl").sum(),
-        "| goalie_game",
-        gg.source.eq("nhl").sum(),
-    )
-    print(
-        "pool rows without a game:",
-        p.gameId.isna().sum(),
-        "| HCH ids fixed:",
-        p.playerId.ne(p.hch_playerId).sum(),
-    )
-    print(
-        "pool played:",
-        round(p.played.mean(), 3),
-        "| dnp_note but played:",
-        (p.dnp_note & p.played).sum(),
-    )
+def git_commit() -> str | None:
+    """Short hash of HEAD, with '-dirty' if there are uncommitted changes. None outside git."""
+    try:
+        run = lambda *c: subprocess.run(["git", *c], cwd=ROOT.parent, capture_output=True, text=True, check=True).stdout.strip()
+        return run("rev-parse", "--short", "HEAD") + ("-dirty" if run("status", "--porcelain", "--", "src") else "")
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def summary(t: dict) -> dict:
+    """What the build produced and how often HCH's own fields are wrong. Written to data/clean/metadata.json.
+    Pass/fail checks are in tests/ (uv run pytest)."""
+    s, pg, gg, p = t["schedule"], t["player_game"], t["goalie_game"], t["pool"]
     lab = p[p.played]
-    print(
-        "hch_scored vs MP label disagree:",
-        (lab.hch_scored != lab.scored.astype(bool)).sum(),
-        "of",
-        len(lab),
-    )
-    bad = lab.groupby("date").agg(mp=("scored", "sum"), hch=("hch_scored", "sum"))
-    print(
-        "dates where HCH has 0 scorers but MP has some:",
-        ((bad.hch == 0) & (bad.mp > 0)).sum(),
-    )
-    print("pool by game_type:", p.game_type.value_counts(dropna=False).to_dict())
-    print(
-        "pool unlabeled by game_type:",
-        p[~p.played].game_type.value_counts(dropna=False).to_dict(),
-    )
-    print("\nsplit summary (rate = P(goal), pool rows exclude no_game):")
+    by_date = lab.groupby("date").agg(mp=("scored", "sum"), hch=("hch_scored", "sum"))
+    gt = lambda x: {("none" if pd.isna(k) else str(int(k))): int(v) for k, v in x.game_type.value_counts(dropna=False).items()}
     a = (
         pg.assign(y=pg.all_goals > 0)
         .groupby(["split", "game_type"], observed=True)
@@ -612,14 +589,46 @@ def summary(t: dict):
     q = (
         p[~p.no_game & p.played]
         .groupby(["split", "game_type"], observed=True)
-        .agg(
-            pool_rows=("scored", "size"),
-            pool_days=("date", "nunique"),
-            pool_rate=("scored", "mean"),
-        )
+        .agg(pool_rows=("scored", "size"), pool_days=("date", "nunique"), pool_rate=("scored", "mean"))
     )
-    print(a.join(q).round(3).to_string())
-    print("\nnow run: uv run pytest")
+    splits = a.join(q).round(3).reset_index()
+    day = lambda d: d.max().date().isoformat()
+    return {
+        "built_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "git_commit": git_commit(),
+        "data_through": {
+            "moneypuck_games": day(t["team_game"].date),
+            "hch_pools": day(p.date),
+            "schedule_final": day(s.date[s.final]),
+        },
+        "tables": {name: {"rows": len(df), "cols": df.shape[1]} for name, df in t.items()},
+        "boxscore_rows": {"player_game": int(pg.source.eq("nhl").sum()), "goalie_game": int(gg.source.eq("nhl").sum())},
+        "pool": {
+            "rows_without_game": int(p.gameId.isna().sum()),
+            "hch_ids_fixed": int(p.playerId.ne(p.hch_playerId).sum()),
+            "played_share": round(float(p.played.mean()), 3),
+            "dnp_note_but_played": int((p.dnp_note & p.played).sum()),
+            "hch_scored_disagrees": int((lab.hch_scored != lab.scored.astype(bool)).sum()),
+            "labeled_rows": len(lab),
+            "dates_hch_0_scorers_mp_some": int(((by_date.hch == 0) & (by_date.mp > 0)).sum()),
+            "by_game_type": gt(p),
+            "unlabeled_by_game_type": gt(p[~p.played]),
+        },
+        # rate = P(goal); pool columns exclude no_game rows
+        "splits": json.loads(splits.astype({"split": str}).to_json(orient="records")),
+    }
+
+
+def report(meta: dict):
+    print(f"built {meta['built_at']} from commit {meta['git_commit']}, data through {meta['data_through']}")
+    for name, d in meta["tables"].items():
+        print(f"{name:14s} ({d['rows']}, {d['cols']})")
+    print("rows from NHL boxscores:", meta["boxscore_rows"])
+    for k, v in meta["pool"].items():
+        print(f"pool {k}: {v}")
+    print("\nsplit summary (rate = P(goal), pool rows exclude no_game):")
+    print(pd.DataFrame(meta["splits"]).set_index(["split", "game_type"]).to_string())
+    print(f"\nwrote {CLEAN / 'metadata.json'}. Now run: uv run pytest")
 
 
 if __name__ == "__main__":
@@ -637,4 +646,6 @@ if __name__ == "__main__":
         if "season" in df:
             df["split"] = split(df.season)
         df.to_parquet(CLEAN / f"{name}.parquet", index=False)
-    summary(tables)
+    meta = summary(tables)
+    (CLEAN / "metadata.json").write_text(json.dumps(meta, indent=2) + "\n")
+    report(meta)
