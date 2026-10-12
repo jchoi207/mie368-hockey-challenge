@@ -42,13 +42,19 @@ MP_DL = "https://peter-tanner.com/moneypuck/downloads"
 
 def mp_season_summary(season: int, kind: str = "skaters") -> pd.DataFrame:
     """season = start year (2024 -> 2024-25). kind: skaters | goalies | lines | teams."""
-    return pd.read_csv(io.StringIO(S.get(f"{MP}/seasonSummary/{season}/regular/{kind}.csv").text))
+    return pd.read_csv(
+        io.StringIO(S.get(f"{MP}/seasonSummary/{season}/regular/{kind}.csv").text)
+    )
 
 
 def mp_player_games(player_id: int, goalie: bool = False) -> pd.DataFrame:
     """Career game-by-game, one row per game x situation (all, 5on5, 5on4, ...)."""
     kind = "goalies" if goalie else "skaters"
-    return pd.read_csv(io.StringIO(S.get(f"{MP}/careers/gameByGame/regular/{kind}/{player_id}.csv").text))
+    return pd.read_csv(
+        io.StringIO(
+            S.get(f"{MP}/careers/gameByGame/regular/{kind}/{player_id}.csv").text
+        )
+    )
 
 
 def mp_shots(season: int) -> pd.DataFrame:
@@ -59,7 +65,10 @@ def mp_shots(season: int) -> pd.DataFrame:
 
 # --- Hockey Challenge Helper. Requires Origin header or returns 403. ---
 HCH = "https://api.hockeychallengehelper.com/api"
-HCH_HEADERS = {"Origin": "https://hockeychallengehelper.com", "Referer": "https://hockeychallengehelper.com/"}
+HCH_HEADERS = {
+    "Origin": "https://hockeychallengehelper.com",
+    "Referer": "https://hockeychallengehelper.com/",
+}
 
 
 def hch_get(endpoint: str, **params) -> dict | None:
@@ -72,7 +81,11 @@ def hch_history(date: str) -> pd.DataFrame:
     d = hch_get("history", datetime=f"{date}T17:00:00.000Z")
     if not d:
         return pd.DataFrame()
-    rows = [{"date": date, "list": l["id"], **p} for l in d["playerLists"] for p in l["players"]]
+    rows = [
+        {"date": date, "list": l["id"], **p}
+        for l in d["playerLists"]
+        for p in l["players"]
+    ]
     return pd.DataFrame(rows)
 
 
@@ -88,7 +101,9 @@ if __name__ == "__main__":
     games = nhl_schedule("2025-01-15")
     print("NHL schedule:", len(games), "games")
     box = nhl_boxscore(games[0]["id"])
-    print("NHL boxscore forwards:", len(box["playerByGameStats"]["homeTeam"]["forwards"]))
+    print(
+        "NHL boxscore forwards:", len(box["playerByGameStats"]["homeTeam"]["forwards"])
+    )
     print("NHL game log:", nhl_game_log(8478402, 20242025).shape)
 
     print("MP skaters 2024:", mp_season_summary(2024).shape)
