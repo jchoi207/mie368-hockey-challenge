@@ -16,3 +16,12 @@ dependencies = [
     "nhl-api-py>=3.3.0",
     "pyarrow>=26.0.0",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
