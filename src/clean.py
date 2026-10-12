@@ -1,9 +1,10 @@
 """Raw files in data/raw -> clean parquet tables in data/clean. See data_plan.md for the fixes applied.
 
-    uv run python src/clean.py
+    uv run python src/clean.py && uv run pytest
 """
 
 import json
+from functools import cache
 from pathlib import Path
 
 import pandas as pd
@@ -15,6 +16,8 @@ FIRST_SEASON = 2019  # start year
 # MoneyPuck pre-2021 codes and early-2022 HCH codes -> NHL triCode
 TEAM_MAP = {"L.A": "LAK", "N.J": "NJD", "S.J": "SJS", "T.B": "TBL", "LA": "LAK", "NJ": "NJD", "SJ": "SJS", "TB": "TBL"}
 SITS = {"all": "all", "5on5": "ev", "5on4": "pp", "4on5": "pk"}
+# season start year -> split. Each season's playoffs go with it. EDA on train only, test touched once.
+SPLITS = {2019: "warmup", 2020: "train", 2021: "train", 2022: "train", 2023: "train", 2024: "val", 2025: "test", 2026: "live"}
 
 
 def team(s: pd.Series) -> pd.Series:
@@ -24,6 +27,10 @@ def team(s: pd.Series) -> pd.Series:
 def game_type(game_id: pd.Series) -> pd.Series:
     """2024020501 -> 2 (regular), 2024030111 -> 3 (playoffs)."""
     return (game_id // 10_000 % 100).astype("int8")
+
+
+def split(season: pd.Series) -> pd.Series:
+    return season.map(SPLITS).astype(pd.CategoricalDtype(["warmup", "train", "val", "test", "live"], ordered=True))
 
 
 def read_gz_dir(d: Path, usecols=None) -> pd.DataFrame:
@@ -80,8 +87,9 @@ def schedule() -> pd.DataFrame:
         "away_score": g.visitingScore,
         "final": g.gameStateId.eq(7),
     })
-    # past games that never went final: unneeded playoff games ("if necessary" game 7s etc.)
-    dead = ~out.final & (out.date < pd.Timestamp.today().normalize())
+    # games that never went final: postponed, cancelled, unneeded playoff games ("if necessary" game 7s etc.).
+    # In the current season only games before the latest final one count, so a stale cache doesn't drop played games.
+    dead = ~out.final & ((out.season < out.season.max()) | (out.date < out.date[out.final].max()))
     return out[~dead].sort_values("gameId").reset_index(drop=True)
 
 
@@ -113,30 +121,44 @@ def player_game() -> pd.DataFrame:
     raw = pd.concat([raw[["playerId", "position", "situation"] + list(SK_SIT) + list(SK_ALL)], keys], axis=1)
     k = ["playerId", "gameId", "season", "game_type", "date", "team", "opp", "home", "position"]
     pg = pivot_situations(raw, k, SK_SIT, SK_ALL).assign(source="mp")
-    box = playoff_box()
+    box = boxscores()[0]
     box = box[~box.set_index(["playerId", "gameId"]).index.isin(pg.set_index(["playerId", "gameId"]).index)]
     return pd.concat([pg, box], ignore_index=True).sort_values(["playerId", "date"]).reset_index(drop=True)
 
 
-def playoff_box() -> pd.DataFrame:
-    """Playoff skater rows from NHL boxscores, to fill gaps in MoneyPuck's career playoff files. No xG columns."""
-    rows = []
+def mmss(t: str) -> int:
+    m, sec = t.split(":")
+    return int(m) * 60 + int(sec)
+
+
+@cache
+def boxscores() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Playoff (skater, goalie) rows from NHL boxscores, to fill gaps in MoneyPuck's career playoff files. No xG.
+    Only players with ice time: boxscores also list dressed players who never got on (e.g. a backup goalie)."""
+    sk, gl = [], []
     for f in sorted((RAW / "nhl" / "boxscore").glob("*.json")):
         b = json.loads(f.read_text())
         for side, other, home in (("homeTeam", "awayTeam", True), ("awayTeam", "homeTeam", False)):
-            for grp in ("forwards", "defense"):
-                for p in b["playerByGameStats"][side][grp]:
-                    m, s = p["toi"].split(":")
-                    rows.append({
-                        "playerId": p["playerId"], "gameId": b["id"], "season": b["season"] // 10_000, "game_type": 3,
-                        "date": b["gameDate"], "team": b[side]["abbrev"], "opp": b[other]["abbrev"], "home": home,
-                        "position": p["position"], "all_toi": int(m) * 60 + int(s), "all_goals": p["goals"],
-                        "all_points": p["points"], "all_sog": p["sog"], "all_hits": p["hits"], "all_shifts": p["shifts"],
-                        "pp_goals": p["powerPlayGoals"], "source": "nhl",
-                    })
-    df = pd.DataFrame(rows)
-    df["date"] = pd.to_datetime(df.date)
-    return df[df.season >= FIRST_SEASON].astype({"season": "int16", "game_type": "int8"})
+            keys = {"gameId": b["id"], "season": b["season"] // 10_000, "game_type": 3, "date": b["gameDate"],
+                    "team": b[side]["abbrev"], "opp": b[other]["abbrev"], "home": home}
+            stats = b["playerByGameStats"][side]
+            for p in stats["forwards"] + stats["defense"]:
+                sk.append({
+                    "playerId": p["playerId"], **keys, "position": p["position"], "all_toi": mmss(p["toi"]),
+                    "all_goals": p["goals"], "all_points": p["points"], "all_sog": p["sog"], "all_hits": p["hits"],
+                    "all_shifts": p["shifts"], "pp_goals": p["powerPlayGoals"], "source": "nhl",
+                })
+            for p in stats["goalies"]:
+                gl.append({"playerId": p["playerId"], **keys, "toi": mmss(p["toi"]), "sa": p["shotsAgainst"],
+                           "ga": p["goalsAgainst"], "source": "nhl"})
+    sk, gl = pd.DataFrame(sk), pd.DataFrame(gl)
+    sk = sk[(sk.all_toi > 0) & sk.position.isin(list("CLRD"))]
+    gl = gl[gl.toi > 0]
+    out = []
+    for df in (sk, gl):
+        df = df.assign(date=pd.to_datetime(df.date))
+        out.append(df[df.season >= FIRST_SEASON].astype({"season": "int16", "game_type": "int8"}).reset_index(drop=True))
+    return out[0], out[1]
 
 
 TM_SIT = {
@@ -170,7 +192,11 @@ def goalie_game() -> pd.DataFrame:
     raw = raw[raw.situation == "all"].drop_duplicates(["playerId", "gameId"]).reset_index(drop=True)
     g = pd.concat([raw[["playerId"]], mp_keys(raw, "playerTeam"), raw[list(GL)].rename(columns=GL)], axis=1)
     g["gsax"] = g.xga - g.ga
-    # no starter flag in the data: the goalie with the most icetime for that team-game
+    g["source"] = "mp"
+    box = boxscores()[1]
+    box = box[~box.set_index(["playerId", "gameId"]).index.isin(g.set_index(["playerId", "gameId"]).index)]
+    g = pd.concat([g, box], ignore_index=True)  # boxscore rows have no xG, so no gsax
+    # no starter flag in MoneyPuck: the goalie with the most icetime for that team-game
     g["starter"] = g.groupby(["gameId", "team"]).toi.rank(ascending=False, method="first").eq(1)
     return g.sort_values(["playerId", "date"]).reset_index(drop=True)
 
@@ -201,7 +227,7 @@ def player_static() -> pd.DataFrame:
     return pd.concat([nhl, mp], ignore_index=True).sort_values("playerId").reset_index(drop=True)
 
 
-def pool(sched: pd.DataFrame, pg: pd.DataFrame) -> pd.DataFrame:
+def pool(sched: pd.DataFrame, pg: pd.DataFrame, static: pd.DataFrame) -> pd.DataFrame:
     rows = []
     for f in sorted((RAW / "hch" / "history").glob("*.json")):
         if f.stat().st_size == 0:
@@ -215,9 +241,30 @@ def pool(sched: pd.DataFrame, pg: pd.DataFrame) -> pd.DataFrame:
                 })
     df = pd.DataFrame(rows)
     df["date"] = pd.to_datetime(df.date)
-    df["hch_team"] = team(df.hch_team)
+    df["hch_team"] = team(df.hch_team.replace("", None))  # blank for some players on 2022-10-13
     df["n_times"] = df.times.str.count(r"\|") + 1
     df["dnp_note"] = df.note.str.contains("Did not play", case=False)
+
+    # HCH sometimes gives a wrong id (0, negative, or stale). For an id we don't know, take the player with the same
+    # last name who played that day for the HCH team, or against it (HCH team is the home team for everyone in early 2022)
+    df["hch_playerId"] = df.playerId
+    last = lambda s: s.str.lower().str.split().str[-1]
+    who = pg[["playerId", "date", "team", "opp"]].merge(static[["playerId", "name"]], on="playerId")
+    who["ln"] = last(who.name)
+    bad = df[~df.playerId.isin(static.playerId)].reset_index().assign(ln=lambda d: last(d.name))
+    m = pd.concat([
+        bad.merge(who, left_on=["date", "ln", "hch_team"], right_on=["date", "ln", c], suffixes=("", "_pg"))
+        for c in ("team", "opp")
+    ]).drop_duplicates(["index", "playerId_pg"])
+    m = m[~m.duplicated("index", keep=False)]  # unique matches only
+    df.loc[m["index"], "playerId"] = m.playerId_pg.to_numpy()
+    # HCH can list the same player twice in a day under two ids: keep one row (HCH's correct id) with all the times
+    dup = df.playerId.isin(static.playerId) & df.duplicated(["date", "playerId"], keep=False)
+    times = df[dup].groupby(["date", "playerId"]).times.agg(lambda t: "|".join(dict.fromkeys("|".join(t).split("|"))))
+    keep = df[dup].assign(fixed=df.playerId.ne(df.hch_playerId)).sort_values("fixed").drop_duplicates(["date", "playerId"])
+    keep = keep.drop(columns=["times", "fixed"]).merge(times.reset_index(), on=["date", "playerId"])
+    df = pd.concat([df[~dup], keep], ignore_index=True)
+    df["n_times"] = df.times.str.count(r"\|") + 1
 
     # game, in order of trust:
     # 1. the player's actual game in MoneyPuck (handles trades and HCH's wrong team field in 2021-22)
@@ -246,19 +293,18 @@ def pool(sched: pd.DataFrame, pg: pd.DataFrame) -> pd.DataFrame:
     df["scored"] = df.goals.gt(0).where(df.played)  # NaN where no MoneyPuck row (DNP, or playoffs not cached)
     df["team_mismatch"] = df.hch_team.ne(df.team)
     df["no_game"] = df.gameId.isna()  # game postponed after the pool was set (mostly COVID, 2021-22)
+    # season from gameId (2024020501 -> 2024), else from the pool date (season starts in fall)
+    df["season"] = (df.gameId // 1_000_000).fillna(df.date.dt.year - (df.date.dt.month < 7)).astype("int16")
     return df.sort_values(["date", "tier", "playerId"]).reset_index(drop=True)
 
 
-def checks(t: dict):
+def summary(t: dict):
+    """What the build produced and how often HCH's own fields are wrong. Pass/fail checks are in tests/ (uv run pytest)."""
     for name, df in t.items():
         print(f"{name:14s} {df.shape}")
-    pg, p, s = t["player_game"], t["pool"], t["schedule"]
-    print("player_game dup keys:", pg.duplicated(["playerId", "gameId"]).sum(), "| rows from NHL boxscores:", pg.source.eq("nhl").sum())
-    short = pg.groupby(["game_type", "gameId", "team"]).size().lt(17).groupby("game_type").sum()
-    print("team-games with < 17 skaters:", short.to_dict())
-    codes = set(s.home) | set(s.away)
-    print("team codes not in schedule:", sorted((set(pg.team) | set(p.team.dropna())) - codes))
-    print("pool rows without a game:", p.gameId.isna().sum())
+    pg, gg, p = t["player_game"], t["goalie_game"], t["pool"]
+    print("rows from NHL boxscores: player_game", pg.source.eq("nhl").sum(), "| goalie_game", gg.source.eq("nhl").sum())
+    print("pool rows without a game:", p.gameId.isna().sum(), "| HCH ids fixed:", p.playerId.ne(p.hch_playerId).sum())
     print("pool played:", round(p.played.mean(), 3), "| dnp_note but played:", (p.dnp_note & p.played).sum())
     lab = p[p.played]
     print("hch_scored vs MP label disagree:", (lab.hch_scored != lab.scored.astype(bool)).sum(), "of", len(lab))
@@ -266,20 +312,28 @@ def checks(t: dict):
     print("dates where HCH has 0 scorers but MP has some:", ((bad.hch == 0) & (bad.mp > 0)).sum())
     print("pool by game_type:", p.game_type.value_counts(dropna=False).to_dict())
     print("pool unlabeled by game_type:", p[~p.played].game_type.value_counts(dropna=False).to_dict())
+    print("\nsplit summary (rate = P(goal), pool rows exclude no_game):")
+    a = pg.assign(y=pg.all_goals > 0).groupby(["split", "game_type"], observed=True).agg(
+        seasons=("season", "nunique"), rows=("y", "size"), rate=("y", "mean"))
+    q = p[~p.no_game & p.played].groupby(["split", "game_type"], observed=True).agg(
+        pool_rows=("scored", "size"), pool_days=("date", "nunique"), pool_rate=("scored", "mean"))
+    print(a.join(q).round(3).to_string())
+    print("\nnow run: uv run pytest")
 
 
 if __name__ == "__main__":
     CLEAN.mkdir(exist_ok=True)
-    sched = schedule()
-    pg = player_game()
+    sched, pg, static = schedule(), player_game(), player_static()
     tables = {
         "schedule": sched,
         "player_game": pg,
         "team_game": team_game(),
         "goalie_game": goalie_game(),
-        "player_static": player_static(),
-        "pool": pool(sched, pg),
+        "player_static": static,
+        "pool": pool(sched, pg, static),
     }
     for name, df in tables.items():
+        if "season" in df:
+            df["split"] = split(df.season)
         df.to_parquet(CLEAN / f"{name}.parquet", index=False)
-    checks(tables)
+    summary(tables)
