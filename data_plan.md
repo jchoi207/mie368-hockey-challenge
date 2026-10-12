@@ -29,14 +29,15 @@ Problems found in the samples:
 | issue | fix |
 | --- | --- |
 | HCH `scored` is false for every player on 144 dates | take the label from MoneyPuck goals. Elsewhere HCH and MoneyPuck disagree on only 18 of ~84k rows |
-| HCH "Did not play." notes are unreliable (566 noted players actually played, and ~250 scratches have no note) | label `played` from whether MoneyPuck has a game row |
+| HCH "Did not play." notes are unreliable (698 noted players actually played, and ~250 scratches have no note) | label `played` from whether MoneyPuck has a game row |
 | 146 pool rows whose game was postponed after the pool was set (mostly COVID, 2021-22) | flag `no_game`, drop from the backtest |
 | HCH runs pools in the playoffs (~11% of rows) | also cache MoneyPuck playoff game logs (`src/cache.py mp_playoffs`) |
-| MoneyPuck career playoff files skip some seasons for some players (2021-22 rosters were short by up to 4 skaters) | fill missing playoff player-games from NHL boxscores (`src/cache.py nhl_playoff_box`) |
+| MoneyPuck career playoff files skip some seasons for some players (2021-22 rosters were short by up to 4 skaters) | fill missing playoff skater and goalie games from NHL boxscores (`src/cache.py nhl_playoff_box`, `clean.boxscores`), keeping only players with ice time. EDM's 2021-22 playoff goalies were missing entirely |
 | From Dec 2021 to early 2022, HCH `team` and `opponent` both hold the home team, so away players get the wrong team | take the game from the player's MoneyPuck row. For scratched players, use his most recent team. HCH team is the last resort |
-| NHL schedule keeps past games that never happened (postponed, COVID-cancelled, unneeded playoff games) | drop past games that never went final |
+| NHL schedule keeps past games that never happened (postponed, COVID-cancelled, unneeded playoff games) | drop games that never went final: all of them in past seasons, and in the current season only those before the latest final game, so a stale cache doesn't drop played games |
 | HCH "Did not play." and injury notes | no game row, so not a training row. In the backtest the pick counts as a miss |
 | HCH notes like "Wrong Team" after trades | take team from the MoneyPuck game row |
+| HCH gives some players a wrong id (0, negative, or stale), so they never join to a game and look like a DNP (~150 rows, mostly 2024-26) | for an unknown id, take the player with the same last name who played that day for the HCH team or against it. Raw id kept in `hch_playerId`. HCH also sometimes lists one player twice under two ids: merge to one row with all times |
 | HCH pool changes during the day (`availableTimes`) | keep the list of times. A player is eligible if listed at any time that day |
 | team codes: MoneyPuck uses `L.A`, `N.J`, `S.J`, `T.B` through 2020-21, HCH uses `LA` in early 2022, ARI became UTA in 2024 | map everything to the NHL triCode |
 | MoneyPuck has 5 rows per game (all, 5on5, 5on4, 4on5, other) | pivot to one row per game with situation-prefixed columns |
@@ -56,9 +57,9 @@ Clean tables (`src/clean.py` writes them to `data/clean/*.parquet`; seasons 2019
 | table | grain | rows | notes |
 | --- | --- | --- | --- |
 | `schedule` | game | 10.6k | includes unplayed 2026-27 games (`final` false), `start_et` |
-| `player_game` | skater x game | 332k | situation columns prefixed `all_`, `ev_` (5on5), `pp_` (5on4), `pk_` (4on5). Label is `all_goals > 0`, base rate 15.1%. `source` is `nhl` for 279 playoff rows filled from boxscores (no xG) |
+| `player_game` | skater x game | 332k | situation columns prefixed `all_`, `ev_` (5on5), `pp_` (5on4), `pk_` (4on5). Label is `all_goals > 0`, base rate 15.1%. `source` is `nhl` for 278 playoff rows filled from boxscores (no xG) |
 | `team_game` | team x game | 18k | goals, xG, shots for and against by situation |
-| `goalie_game` | goalie x game | 20k | `gsax`, `starter` (most icetime, since there's no starter flag) |
+| `goalie_game` | goalie x game | 20k | `gsax`, `starter` (most icetime, since there's no starter flag). `source` is `nhl` for 16 playoff rows filled from boxscores (no xG, so no `gsax`) |
 | `player_static` | player | 3.4k | latest NHL bio, MoneyPuck lookup fills gaps |
 | `pool` | date x player | 99k | `tier` (1 to 3), `times`, `gameId`, `played`, `goals`, `scored`, `no_game`, `team_mismatch`, plus raw HCH fields |
 
@@ -85,17 +86,48 @@ Leakage to watch:
 
 ## 4. Split
 
-Build the clean tables first, split afterwards, by season and never randomly. Anything fitted (priors, league averages, scalers, calibration) is fit on train only.
+By season, never randomly. Each season's playoffs belong to that season (they come after it, so nothing leaks). `clean.py` writes a `split` column on every table with a season (`SPLITS` in `src/clean.py`), so every notebook uses the same split.
 
-| split | seasons |
-| --- | --- |
-| warm-up (features only) | 2019-20 |
-| train | 2020-21 to 2023-24 |
-| validation | 2024-25 |
-| test (touched once) | 2025-26 |
-| live forward test | 2026-27 |
+| split | seasons | use |
+| --- | --- | --- |
+| `warmup` | 2019-20 | feature history only, never a training row |
+| `train` | 2020-21 to 2023-24 | EDA, model fitting, priors, scalers |
+| `val` | 2024-25 | tuning, model choice, calibration |
+| `test` | 2025-26 | final result, touched once |
+| `live` | 2026-27 | forward test as the season runs |
 
-Report validation and test results on all skater-games and on the pool subset. 2020-21 (56 games, regional divisions) could move to warm-up.
+Rules:
+
+- EDA only on `train`. Looking at `val` or `test` makes them less honest.
+- Fit calibration on `val`, not `train` (the model is overconfident on its own training data).
+- Before the test run, refit on `train` + `val` with the chosen settings.
+- Report every result split by `game_type` (2 regular, 3 playoffs).
+
+At a glance (rate = share of skater-games with a goal; pool = HCH rows with a MoneyPuck game, `no_game` excluded):
+
+| split | type | skater-games | rate | pool rows | pool days | pool rate |
+| --- | --- | --- | --- | --- | --- | --- |
+| warmup | reg | 38.9k | 14.8% | | | |
+| warmup | playoff | 4.7k | 13.7% | | | |
+| train | reg | 172.8k | 15.1% | 46.6k | 482 | 17.8% |
+| train | playoff | 12.6k | 14.6% | 6.7k | 136 | 15.4% |
+| val | reg | 47.2k | 14.9% | 18.5k | 178 | 16.6% |
+| val | playoff | 3.1k | 15.3% | 1.7k | 46 | 20.0% |
+| test | reg | 47.2k | 15.2% | 17.1k | 167 | 17.4% |
+| test | playoff | 3.0k | 14.9% | 1.8k | 44 | 14.5% |
+| live | reg | 2.5k (to 2026-10-09) | 15.1% | 0.8k | 9 | 18.3% |
+
+Pool per day and tier hit rate (played rows):
+
+| split | type | players per tier per day (median) | tier 1 / 2 / 3 hit rate |
+| --- | --- | --- | --- |
+| train | reg | 33 / 33 / 34 | 28.1 / 16.3 / 8.8% |
+| train | playoff | 14 / 15 / 14 | 26.2 / 12.7 / 7.0% |
+| val | reg | 37 / 36 / 39 | 25.7 / 16.2 / 7.4% |
+| val | playoff | 10 / 14 / 14 | 28.6 / 19.1 / 12.7% |
+| test | reg | 35 / 35 / 41 | 26.4 / 16.7 / 9.6% |
+| test | playoff | 14 / 15 / 12 | 23.9 / 11.0 / 8.9% |
+
 
 ## Updating the cache
 

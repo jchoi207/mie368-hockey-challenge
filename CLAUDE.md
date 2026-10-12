@@ -6,14 +6,14 @@ Predict P(skater scores at least 1 goal) per game from pre-game info only, then 
 
 - `uv sync`. Never pip install.
 - `uv run python src/cache.py [step]` downloads to `data/raw`. `refresh` re-pulls the current season only.
-- `uv run python src/clean.py` rebuilds `data/clean/*.parquet` and prints checks. Rerun after any change to `clean.py` and confirm the checks still pass.
+- `uv run python src/clean.py` rebuilds `data/clean/*.parquet` and prints a summary. Then `uv run pytest` checks the tables (`tests/test_clean.py`, known source gaps listed at the top). Rerun both after any change to `clean.py` or a `cache.py refresh`.
 
 ## Data rules
 
 - `data/raw` holds unmodified source responses. Never edit them. All fixes go in `src/clean.py`.
 - Labels and "played" come from MoneyPuck, never from HCH `scored` or notes (unreliable).
 - Grain is player x game. Features use only games strictly before the target game's date.
-- Split by season, never randomly. Fit priors, scalers, and calibration on train only.
+- Split by season, never randomly: use the `split` column (`SPLITS` in `clean.py`, see `data_plan.md` section 4). EDA and fitting on `train` only, calibration on `val`, `test` touched once.
 - HCH API needs the `Origin: https://hockeychallengehelper.com` header. Keep requests slow.
 
 ## Style
