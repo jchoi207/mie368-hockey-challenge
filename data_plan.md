@@ -136,4 +136,4 @@ Pool per day and tier hit rate (played rows):
 ## Next
 
 1. Cache and clean tables done
-2. `src/features.py`: build the as-of feature table and join the pools
+2. `src/features.py` built (`features.build`, names are `<stat>_<scope>`). Next: join onto the pools, model, calibrate

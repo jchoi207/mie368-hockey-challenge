@@ -18,7 +18,7 @@ To pull new games later: `uv run python src/cache.py refresh`.
 ## Layout
 
 ```
-src/        sources.py (fetchers), cache.py (download), clean.py (raw to tables)
+src/        sources.py (fetchers), cache.py (download), clean.py (raw to tables), features.py (pre-game features)
 tests/      test_clean.py, checks on the clean tables
 notebooks/  walkthrough.ipynb traces one pick from raw files to clean tables
 data/       raw/ and clean/, not in git
