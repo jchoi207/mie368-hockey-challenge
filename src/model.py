@@ -32,7 +32,9 @@ def load() -> pd.DataFrame:
     """All pool rows with a game (no_game dropped), features joined on (playerId, gameId).
     Scratched rows (played False) have no game row: player features come from his last game before the date
     (one game stale, `stale` True), game features (home, opponent, rest, playoff) from the pool row's own game,
-    and scored is 0. They are never fit on, only picked from."""
+    and scored is 0. They are never fit on, only picked from.
+    `midnight`: listed in the 12:00 AM snapshot. HCH refills the lists as games lock, so the rest were only added
+    later in the day. The backtest picks from midnight rows (the pool you see when picking before any game)."""
     L = lambda n: pd.read_parquet(clean.CLEAN / f"{n}.parquet")
     pg, static, tg, gg, pool = L("player_game"), L("player_static"), L("team_game"), L("goalie_game"), L("pool")
     f = features.build(pg, static, tg, gg).join(pg[["playerId", "gameId", "date"]])
@@ -41,6 +43,7 @@ def load() -> pd.DataFrame:
     p = pool.loc[~pool.no_game, cols].reset_index(drop=True)
     p["game_type"] = p.game_type.fillna(p.groupby("date").game_type.transform("max"))
     p["scored"] = p.scored.fillna(False).astype("int8")
+    p["midnight"] = pool.loc[~pool.no_game, "times"].str.split("|").apply(lambda t: "12:00 AM" in t).to_numpy()
 
     f = f.drop(columns="home")
     out = p.merge(f.drop(columns="date"), how="left", on=["playerId", "gameId"], validate="many_to_one")
@@ -136,8 +139,11 @@ def metrics(d: pd.DataFrame, p: str, base: dict) -> pd.DataFrame:
     return pd.DataFrame(rows).set_index(["tier", "game_type"])
 
 
-def picks(d: pd.DataFrame, score: str) -> pd.DataFrame:
-    """Highest `score` per (date, tier), from every listed player (scratches included, they count as misses)."""
+def picks(d: pd.DataFrame, score: str, midnight: bool = True) -> pd.DataFrame:
+    """Highest `score` per (date, tier) among listed players (scratches included, they count as misses).
+    midnight=True picks only from the 12:00 AM snapshot."""
+    if midnight:
+        d = d[d.midnight]
     return d.loc[d.groupby(["date", "tier"])[score].idxmax()]
 
 
