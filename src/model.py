@@ -22,7 +22,7 @@ import features
 from challenge import POINTS
 
 TIERS = (1, 2, 3)
-X_COLS = list(features.FEATURES)
+X_COLS = features.MODEL_FEATURES
 OUT = clean.ROOT / "models"
 GRID_C = (0.003, 0.01, 0.03, 0.1, 0.3, 1.0, 3.0, 10.0)
 GRID_L1 = (0.1, 0.3, 0.5, 0.7, 0.9)  # 0 is ridge, 1 is lasso
@@ -30,22 +30,35 @@ GRID_L1 = (0.1, 0.3, 0.5, 0.7, 0.9)  # 0 is ridge, 1 is lasso
 
 def load() -> pd.DataFrame:
     """All pool rows with a game (no_game dropped), features joined on (playerId, gameId).
-    Scratched rows (played False) have no game row, so they get the features of the player's last game
-    before the date (one game stale, `stale` True) and scored 0. They are never fit on, only picked from."""
+    Scratched rows (played False) have no game row: player features come from his last game before the date
+    (one game stale, `stale` True), game features (home, opponent, rest, playoff) from the pool row's own game,
+    and scored is 0. They are never fit on, only picked from."""
     L = lambda n: pd.read_parquet(clean.CLEAN / f"{n}.parquet")
     pg, static, tg, gg, pool = L("player_game"), L("player_static"), L("team_game"), L("goalie_game"), L("pool")
     f = features.build(pg, static, tg, gg).join(pg[["playerId", "gameId", "date"]])
 
-    cols = ["date", "tier", "playerId", "name", "team", "gameId", "game_type", "split", "played", "scored"]
+    cols = ["date", "tier", "playerId", "name", "team", "opp", "home", "gameId", "game_type", "split", "played", "scored"]
     p = pool.loc[~pool.no_game, cols].reset_index(drop=True)
     p["game_type"] = p.game_type.fillna(p.groupby("date").game_type.transform("max"))
     p["scored"] = p.scored.fillna(False).astype("int8")
 
+    f = f.drop(columns="home")
     out = p.merge(f.drop(columns="date"), how="left", on=["playerId", "gameId"], validate="many_to_one")
     dnp = ~out.played
+    fcols = [c for c in features.FEATURES if c != "home"]
     left = out.loc[dnp, ["date", "playerId"]].reset_index().sort_values("date")
-    last = pd.merge_asof(left, f.sort_values("date"), on="date", by="playerId", allow_exact_matches=False)
-    out.loc[last["index"], X_COLS] = last[X_COLS].to_numpy()
+    last = pd.merge_asof(left, f.assign(last_date=f.date).sort_values("date"), on="date", by="playerId", allow_exact_matches=False)
+    last = last.set_index("index")
+    out.loc[last.index, fcols] = last[fcols].to_numpy()
+    rest = (last.date - last.last_date).dt.days
+    s = out.loc[dnp]
+    out.loc[dnp, "b2b"] = rest.eq(1)
+    out.loc[dnp, "long_rest"] = rest.ge(features.LONG_REST)
+    out.loc[dnp, "no_prev_game"] = last.last_date.isna()
+    out.loc[dnp, "opp_xga_per60_szntd"] = features.opp_form(tg, s)["opp_xga_per60_szntd"]
+    out.loc[dnp, "opp_gsax_per60_szntd"] = features.opp_gsax(gg, s)
+    out["is_playoff"] = out.game_type.eq(3)
+    out["home"] = out.home.astype(float)
     out["stale"] = dnp
     return out.astype({"game_type": "int8"})
 
