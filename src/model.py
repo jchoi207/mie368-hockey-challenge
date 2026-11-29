@@ -78,7 +78,7 @@ def model(C: float = 0.1, l1_ratio: float = 0.5):
     return make_pipeline(
         SimpleImputer(strategy="median"),
         StandardScaler(),
-        LogisticRegression(solver="saga", C=C, l1_ratio=l1_ratio, max_iter=5000),
+        LogisticRegression(solver="saga", C=C, l1_ratio=l1_ratio, max_iter=5000, random_state=0),
     )
 
 
