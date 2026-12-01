@@ -14,12 +14,14 @@ from challenge import norm
 
 SRC = clean.RAW / "humans" / "picks_2026.csv"
 OUT = clean.CLEAN / "human_picks.csv"
-COLORS = {"jason": "9DC3E6", "will": "A9D08E", "victor": "FFE699"}  # row fill when the pick scored
+COLORS = {"Participant A": "9DC3E6", "Participant B": "A9D08E", "Participant C": "FFE699"}  # row fill when scored
 
 
 def load_raw() -> pd.DataFrame:
+    """Participants are anonymised as Participant A, B, C in order of first appearance in the sheet."""
     h = pd.read_csv(SRC, usecols=range(5)).dropna(subset=["Pool"])
     h.columns = ["tier", "typed", "participant", "scored_manual", "date"]  # sheet has Player/Pool headers swapped
+    h["participant"] = h.participant.map({n: f"Participant {chr(65 + i)}" for i, n in enumerate(h.participant.unique())})
     h["date"] = pd.to_datetime(h.date.str.replace("/", "-"))
     h["tier"] = h.tier.astype(int)
     h["typed"] = h.typed.str.strip()
