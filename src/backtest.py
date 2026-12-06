@@ -1,4 +1,4 @@
-"""Daily-pick backtest of the model against simple rules on the 12:00 AM pool (as in model_v2.ipynb and the
+"""Daily-pick backtest of the model against simple rules on the 12:00 AM pool (as in model.ipynb and the
 preliminary report's Figure 4). Used by notebooks/test.ipynb and notebooks/live.ipynb.
 
 Rules, each taking one player per tier per pool day (a scratched pick is a miss):

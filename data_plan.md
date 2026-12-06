@@ -38,7 +38,7 @@ Problems found in the samples:
 | HCH "Did not play." and injury notes | no game row, so not a training row. In the backtest the pick counts as a miss |
 | HCH notes like "Wrong Team" after trades | take team from the MoneyPuck game row |
 | HCH gives some players a wrong id (0, negative, or stale), so they never join to a game and look like a DNP (~150 rows, mostly 2024-26) | for an unknown id, take the player with the same last name who played that day for the HCH team or against it. Raw id kept in `hch_playerId`. HCH also sometimes lists one player twice under two ids: merge to one row with all times |
-| HCH pool changes during the day (`availableTimes`) | keep the list of times. A player is eligible if listed at any time that day |
+| HCH pool changes during the day (`availableTimes`) | keep the list of times (`pool.times`). The backtest uses only the 12:00 AM snapshot (`midnight` in `model.load`), the pool you see before any game locks. Later snapshots add players as games lock (about half of all rows) |
 | team codes: MoneyPuck uses `L.A`, `N.J`, `S.J`, `T.B` through 2020-21, HCH uses `LA` in early 2022, ARI became UTA in 2024 | map everything to the NHL triCode |
 | MoneyPuck has 5 rows per game (all, 5on5, 5on4, 4on5, other) | pivot to one row per game with situation-prefixed columns |
 | NHL schedule includes preseason (type 1), playoffs (3), all-star (19, 20) | keep regular season (2). Playoffs only if HCH runs then |
@@ -137,3 +137,4 @@ Pool per day and tier hit rate (played rows):
 
 1. Cache and clean tables done
 2. `src/features.py` built (`features.build`, names are `<stat>_<scope>`). Next: join onto the pools, model, calibrate
+3. `src/model.py`: one elastic-net logistic regression per tier on played pool rows, tuned on val. `notebooks/model.ipynb` runs val (fit on train) and test (refit on train + val) with a Tims-points and streak backtest. Next: calibrate on val, lineup check
